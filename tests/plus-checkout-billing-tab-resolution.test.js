@@ -1,0 +1,981 @@
+﻿const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+
+function loadPlusCheckoutBillingModule() {
+  const source = fs.readFileSync('flows/openai/background/steps/fill-plus-checkout.js', 'utf8');
+  const globalScope = {};
+  return new Function('self', `${source}; return self.MultiPageBackgroundPlusCheckoutBilling;`)(globalScope);
+}
+
+function createAddressSeed() {
+  return {
+    countryCode: 'DE',
+    query: 'Berlin Mitte',
+    suggestionIndex: 1,
+    fallback: {
+      address1: 'Unter den Linden',
+      city: 'Berlin',
+      region: 'Berlin',
+      postalCode: '10117',
+    },
+  };
+}
+
+function createAuAddressSeed() {
+  return {
+    countryCode: 'AU',
+    query: 'Sydney NSW',
+    suggestionIndex: 1,
+    fallback: {
+      address1: 'George Street',
+      city: 'Sydney',
+      region: 'New South Wales',
+      postalCode: '2000',
+    },
+  };
+}
+
+function createIdAddressSeed() {
+  return {
+    countryCode: 'ID',
+    query: 'Jakarta Indonesia',
+    suggestionIndex: 1,
+    fallback: {
+      address1: 'Jalan M.H. Thamrin No. 1',
+      city: 'Jakarta',
+      region: 'DKI Jakarta',
+      postalCode: '10310',
+    },
+  };
+}
+
+function createKrAddressSeed() {
+  return {
+    countryCode: 'KR',
+    query: 'Seoul Jung-gu',
+    suggestionIndex: 1,
+    fallback: {
+      address1: 'Sejong-daero 110',
+      city: 'Jung-gu',
+      region: 'Seoul',
+      postalCode: '04524',
+    },
+  };
+}
+
+function createSuccessfulBillingResult() {
+  return {
+    countryText: 'Germany',
+    structuredAddress: {
+      address1: 'Unter den Linden',
+      city: 'Berlin',
+      postalCode: '10117',
+    },
+  };
+}
+
+function createExecutorHarness({
+  frames,
+  stateByFrame,
+  readyByFrame = {},
+  fetchImpl = null,
+  getAddressSeedForCountry = () => createAddressSeed(),
+  getState = null,
+  queryTabsInAutomationWindow = null,
+  markCurrentRegistrationAccountUsed = async () => {},
+  onClickSubscribe = null,
+  probeIpProxyExit = null,
+  onSetState = null,
+  sleepWithStop = null,
+  submitRedirectUrl = 'https://www.paypal.com/checkoutnow',
+}) {
+  const api = loadPlusCheckoutBillingModule();
+  const events = {
+    completed: [],
+    ensuredTabs: [],
+    injectedAllFrames: false,
+    logs: [],
+    messages: [],
+    sleeps: [],
+    states: [],
+    waitedUrls: [],
+  };
+  const checkoutTab = {
+    id: 42,
+    url: 'https://chatgpt.com/checkout/openai_ie/cs_test',
+    status: 'complete',
+  };
+
+  const executor = api.createPlusCheckoutBillingExecutor({
+    addLog: async (message, level = 'info') => events.logs.push({ message, level }),
+    chrome: {
+      tabs: {
+        get: async (tabId) => (tabId === checkoutTab.id ? checkoutTab : null),
+        query: async (queryInfo) => {
+          if (queryInfo.active && queryInfo.currentWindow) {
+            return [checkoutTab];
+          }
+          if (queryInfo.url === 'https://chatgpt.com/checkout/*') {
+            return [checkoutTab];
+          }
+          return [];
+        },
+        sendMessage: async (tabId, message, options = {}) => {
+          const frameId = Number.isInteger(options.frameId) ? options.frameId : 0;
+          events.messages.push({ tabId, message, frameId });
+          const hasConfiguredState = Object.prototype.hasOwnProperty.call(stateByFrame, frameId);
+          if (message.type === 'PING') {
+            if (readyByFrame[frameId] === false) {
+              throw new Error('No receiving end');
+            }
+            return { ok: true, source: 'plus-checkout' };
+          }
+          if (readyByFrame[frameId] === false && !hasConfiguredState) {
+            throw new Error('No receiving end');
+          }
+          if (message.type === 'PLUS_CHECKOUT_GET_STATE') {
+            return stateByFrame[frameId] || { hasPayPal: false, paypalCandidates: [] };
+          }
+          if (message.type === 'PLUS_CHECKOUT_CLICK_SUBSCRIBE') {
+            if (typeof onClickSubscribe === 'function') {
+              const clickResult = await onClickSubscribe({ checkoutTab, events, frameId, message, tabId });
+              if (clickResult !== undefined) {
+                return clickResult;
+              }
+            } else {
+              checkoutTab.url = submitRedirectUrl;
+            }
+          }
+          return createSuccessfulBillingResult();
+        },
+      },
+      scripting: {
+        executeScript: async (details) => {
+          if (details.target?.allFrames) {
+            events.injectedAllFrames = true;
+          }
+        },
+      },
+      webNavigation: {
+        getAllFrames: async () => frames,
+      },
+    },
+    completeNodeFromBackground: async (step, payload) => events.completed.push({ step, payload }),
+    ensureContentScriptReadyOnTabUntilStopped: async (source, tabId) => events.ensuredTabs.push({ source, tabId }),
+    fetch: fetchImpl,
+    generateRandomName: () => ({ firstName: 'Ada', lastName: 'Lovelace' }),
+    getAddressSeedForCountry,
+    getState: typeof getState === 'function' ? getState : async () => ({}),
+    getTabId: async () => null,
+    isTabAlive: async () => false,
+    markCurrentRegistrationAccountUsed,
+    ...(typeof queryTabsInAutomationWindow === 'function' ? { queryTabsInAutomationWindow } : {}),
+    setState: async (updates) => {
+      events.states.push(updates);
+      if (typeof onSetState === 'function') {
+        await onSetState(updates, events);
+      }
+    },
+    sleepWithStop: sleepWithStop || (async (ms) => events.sleeps.push(ms)),
+    waitForTabCompleteUntilStopped: async () => checkoutTab,
+    waitForTabUrlMatchUntilStopped: async (tabId, matcher) => {
+      events.waitedUrls.push({ tabId });
+      assert.equal(matcher(submitRedirectUrl), true);
+      return { id: tabId, url: submitRedirectUrl };
+    },
+    ...(typeof probeIpProxyExit === 'function' ? { probeIpProxyExit } : {}),
+  });
+
+  return { checkoutTab, events, executor };
+}
+
+test('Plus checkout billing stops before PayPal when today due amount is non-zero', async () => {
+  const markCalls = [];
+  const { events, executor } = createExecutorHarness({
+    frames: [{ frameId: 0, url: 'https://chatgpt.com/checkout/openai_ie/cs_test' }],
+    stateByFrame: {
+      0: {
+        hasPayPal: true,
+        paypalCandidates: [{ tag: 'button', text: 'PayPal' }],
+        billingFieldsVisible: true,
+        hasSubscribeButton: true,
+        checkoutAmountSummary: {
+          hasTodayDue: true,
+          amount: 19.33,
+          isZero: false,
+          rawAmount: '€19.33',
+        },
+      },
+    },
+    markCurrentRegistrationAccountUsed: async (state, options) => {
+      markCalls.push({ state, options });
+      return { updated: true };
+    },
+  });
+
+  await assert.rejects(
+    () => executor.executePlusCheckoutBilling({ email: 'paid@example.com' }),
+    /PLUS_CHECKOUT_NON_FREE_TRIAL::/
+  );
+
+  assert.equal(events.messages.some((entry) => entry.message.type === 'PLUS_CHECKOUT_CLICK_SUBSCRIBE'), false);
+  assert.equal(events.completed.length, 0);
+  assert.equal(markCalls.length, 1);
+  assert.equal(markCalls[0].state.email, 'paid@example.com');
+  assert.equal(events.logs.some((entry) => /今日应付金额不是 0/.test(entry.message)), true);
+});
+
+test('Plus checkout billing uses the current checkout tab when step 6 did not register one', async () => {
+  const { checkoutTab, events, executor } = createExecutorHarness({
+    frames: [{ frameId: 0, url: 'https://chatgpt.com/checkout/openai_ie/cs_test' }],
+    stateByFrame: {
+      0: {
+        hasPayPal: true,
+        paypalCandidates: [{ tag: 'button', text: 'PayPal' }],
+        billingFieldsVisible: true,
+        hasSubscribeButton: true,
+      },
+    },
+  });
+
+  await executor.executePlusCheckoutBilling({});
+
+  assert.deepEqual(events.ensuredTabs[0], { source: 'plus-checkout', tabId: checkoutTab.id });
+  assert.equal(events.messages.some((entry) => entry.message.type === 'PLUS_CHECKOUT_SELECT_PAYPAL' && entry.frameId === 0), true);
+  assert.equal(events.messages.some((entry) => entry.message.type === 'PLUS_CHECKOUT_FILL_BILLING_ADDRESS' && entry.frameId === 0), true);
+  assert.equal(events.messages.some((entry) => entry.message.type === 'PLUS_CHECKOUT_CLICK_SUBSCRIBE' && entry.frameId === 0), true);
+  assert.equal(events.completed[0].step, 'plus-checkout-billing');
+  assert.equal(events.states.some((updates) => updates.plusCheckoutTabId === checkoutTab.id), true);
+  assert.equal(events.logs.some((entry) => /当前已在 Plus Checkout 页面/.test(entry.message)), true);
+});
+
+test('Plus checkout billing waits on processing subscribe text before clicking a ready subscribe button again', async () => {
+  const originalNow = Date.now;
+  let now = 0;
+  let clickCalls = 0;
+  Date.now = () => now;
+  try {
+    const { events, executor } = createExecutorHarness({
+      frames: [{ frameId: 0, url: 'https://chatgpt.com/checkout/openai_ie/cs_test' }],
+      stateByFrame: {
+        0: {
+          hasPayPal: true,
+          paypalCandidates: [{ tag: 'button', text: 'PayPal' }],
+          billingFieldsVisible: true,
+          hasSubscribeButton: true,
+        },
+      },
+      onClickSubscribe: async ({ checkoutTab }) => {
+        clickCalls += 1;
+        if (clickCalls === 1) {
+          return {
+            clicked: false,
+            subscribeButtonStatus: 'processing',
+            subscribeButtonText: '订阅正在处理',
+          };
+        }
+        checkoutTab.url = 'https://www.paypal.com/checkoutnow';
+        return {
+          clicked: true,
+          subscribeButtonStatus: 'clicked',
+          subscribeButtonText: '订阅',
+        };
+      },
+      sleepWithStop: async (ms) => {
+        events.sleeps.push(ms);
+        now += ms;
+      },
+    });
+
+    await executor.executePlusCheckoutBilling({});
+
+    const subscribeMessages = events.messages.filter((entry) => entry.message.type === 'PLUS_CHECKOUT_CLICK_SUBSCRIBE');
+    assert.equal(subscribeMessages.length, 2);
+    assert.equal(subscribeMessages.some((entry) => entry.message.payload.allowBusySubscribeButton !== undefined), false);
+    assert.equal(events.sleeps.filter((ms) => ms === 500).length >= 20, true);
+    assert.equal(events.logs.some((entry) => /本轮未点击/.test(entry.message)), true);
+    assert.equal(events.completed[0].step, 'plus-checkout-billing');
+  } finally {
+    Date.now = originalNow;
+  }
+});
+
+test('Plus checkout billing searches checkout tabs inside the locked automation window', async () => {
+  const queries = [];
+  const { checkoutTab, executor } = createExecutorHarness({
+    frames: [{ frameId: 0, url: 'https://chatgpt.com/checkout/openai_ie/cs_test' }],
+    queryTabsInAutomationWindow: async (queryInfo) => {
+      queries.push(queryInfo);
+      if (queryInfo?.active) {
+        return [];
+      }
+      if (queryInfo?.url === 'https://chatgpt.com/checkout/*') {
+        return [checkoutTab];
+      }
+      return [];
+    },
+    stateByFrame: {
+      0: {
+        hasPayPal: true,
+        paypalCandidates: [{ tag: 'button', text: 'PayPal' }],
+        billingFieldsVisible: true,
+        hasSubscribeButton: true,
+      },
+    },
+  });
+
+  await executor.executePlusCheckoutBilling({});
+
+  assert.deepEqual(queries, [
+    { active: true, currentWindow: true },
+    { url: 'https://chatgpt.com/checkout/*' },
+  ]);
+});
+
+test('Plus checkout billing sends the billing command to the iframe that contains PayPal', async () => {
+  const { events, executor } = createExecutorHarness({
+    frames: [
+      { frameId: 0, url: 'https://chatgpt.com/checkout/openai_ie/cs_test' },
+      { frameId: 7, url: 'https://js.stripe.com/v3/elements-inner-payment.html' },
+      { frameId: 8, url: 'https://js.stripe.com/v3/elements-inner-address.html' },
+    ],
+    stateByFrame: {
+      0: { hasPayPal: false, paypalCandidates: [], hasSubscribeButton: true },
+      7: { hasPayPal: true, paypalCandidates: [{ tag: 'button', text: 'PayPal' }] },
+      8: { hasPayPal: false, paypalCandidates: [], billingFieldsVisible: true },
+    },
+  });
+
+  await executor.executePlusCheckoutBilling({});
+
+  const selectMessage = events.messages.find((entry) => entry.message.type === 'PLUS_CHECKOUT_SELECT_PAYPAL');
+  const fillMessage = events.messages.find((entry) => entry.message.type === 'PLUS_CHECKOUT_FILL_BILLING_ADDRESS');
+  const subscribeMessage = events.messages.find((entry) => entry.message.type === 'PLUS_CHECKOUT_CLICK_SUBSCRIBE');
+  assert.equal(selectMessage.frameId, 7);
+  assert.equal(fillMessage.frameId, 8);
+  assert.equal(subscribeMessage.frameId, 0);
+  assert.equal(events.logs.some((entry) => /checkout iframe/.test(entry.message)), true);
+  assert.equal(events.completed[0].step, 'plus-checkout-billing');
+});
+
+test('Plus checkout billing still inspects a frame when ping readiness is stale', async () => {
+  const { events, executor } = createExecutorHarness({
+    frames: [
+      { frameId: 0, url: 'https://chatgpt.com/checkout/openai_ie/cs_test' },
+      { frameId: 7, url: 'https://js.stripe.com/v3/elements-inner-payment.html' },
+      { frameId: 8, url: 'https://js.stripe.com/v3/elements-inner-address.html' },
+    ],
+    stateByFrame: {
+      0: {
+        hasPayPal: true,
+        paypalCandidates: [{ tag: 'button', text: 'PayPal' }],
+        hasSubscribeButton: true,
+      },
+      7: { hasPayPal: false, paypalCandidates: [] },
+      8: { hasPayPal: false, paypalCandidates: [], billingFieldsVisible: true },
+    },
+    readyByFrame: {
+      0: false,
+    },
+  });
+
+  await executor.executePlusCheckoutBilling({});
+
+  const selectMessage = events.messages.find((entry) => entry.message.type === 'PLUS_CHECKOUT_SELECT_PAYPAL');
+  assert.equal(selectMessage.frameId, 0);
+  assert.equal(events.completed[0].step, 'plus-checkout-billing');
+});
+
+test('Plus checkout billing uses the autocomplete iframe for address suggestions when Stripe splits it out', async () => {
+  const { events, executor } = createExecutorHarness({
+    frames: [
+      { frameId: 0, url: 'https://chatgpt.com/checkout/openai_ie/cs_test' },
+      { frameId: 7, url: 'https://js.stripe.com/v3/elements-inner-payment.html' },
+      { frameId: 8, url: 'https://js.stripe.com/v3/elements-inner-address.html' },
+      { frameId: 9, url: 'https://js.stripe.com/v3/elements-inner-autocompl.html' },
+    ],
+    stateByFrame: {
+      0: { hasPayPal: false, paypalCandidates: [], hasSubscribeButton: true },
+      7: { hasPayPal: true, paypalCandidates: [{ tag: 'button', text: 'PayPal' }] },
+      8: { hasPayPal: false, paypalCandidates: [], billingFieldsVisible: true },
+      9: { hasPayPal: false, paypalCandidates: [] },
+    },
+  });
+
+  await executor.executePlusCheckoutBilling({});
+
+  const fillQueryMessage = events.messages.find((entry) => entry.message.type === 'PLUS_CHECKOUT_FILL_ADDRESS_QUERY');
+  const suggestionMessage = events.messages.find((entry) => entry.message.type === 'PLUS_CHECKOUT_SELECT_ADDRESS_SUGGESTION');
+  const ensureAddressMessage = events.messages.find((entry) => entry.message.type === 'PLUS_CHECKOUT_ENSURE_BILLING_ADDRESS');
+  const combinedFillMessage = events.messages.find((entry) => entry.message.type === 'PLUS_CHECKOUT_FILL_BILLING_ADDRESS');
+  assert.equal(fillQueryMessage.frameId, 8);
+  assert.equal(suggestionMessage.frameId, 9);
+  assert.equal(ensureAddressMessage.frameId, 8);
+  assert.equal(combinedFillMessage, undefined);
+  assert.equal(events.logs.some((entry) => /Google 地址推荐/.test(entry.message)), true);
+  assert.equal(events.completed[0].step, 'plus-checkout-billing');
+});
+
+test('Plus checkout billing skips Google autocomplete when meiguodizhi returns a complete address', async () => {
+  const fetchRequests = [];
+  const { events, executor } = createExecutorHarness({
+    frames: [
+      { frameId: 0, url: 'https://chatgpt.com/checkout/openai_ie/cs_test' },
+      { frameId: 7, url: 'https://js.stripe.com/v3/elements-inner-payment.html' },
+      { frameId: 8, url: 'https://js.stripe.com/v3/elements-inner-address.html' },
+      { frameId: 9, url: 'https://js.stripe.com/v3/elements-inner-autocompl.html' },
+    ],
+    stateByFrame: {
+      0: { hasPayPal: false, paypalCandidates: [], hasSubscribeButton: true },
+      7: { hasPayPal: true, paypalCandidates: [{ tag: 'button', text: 'PayPal' }] },
+      8: { hasPayPal: false, paypalCandidates: [], billingFieldsVisible: true },
+      9: { hasPayPal: false, paypalCandidates: [] },
+    },
+    fetchImpl: async (url, init) => {
+      fetchRequests.push({ url, init });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          status: 'ok',
+          address: {
+            Address: 'Rosa-Luxemburg-Strasse 40',
+            City: 'Berlin',
+            State: 'Berlin',
+            Zip_Code: '69081',
+          },
+        }),
+      };
+    },
+  });
+
+  await executor.executePlusCheckoutBilling({});
+
+  const fillQueryMessage = events.messages.find((entry) => entry.message.type === 'PLUS_CHECKOUT_FILL_ADDRESS_QUERY');
+  const suggestionMessage = events.messages.find((entry) => entry.message.type === 'PLUS_CHECKOUT_SELECT_ADDRESS_SUGGESTION');
+  const ensureAddressMessage = events.messages.find((entry) => entry.message.type === 'PLUS_CHECKOUT_ENSURE_BILLING_ADDRESS');
+  const combinedFillMessage = events.messages.find((entry) => entry.message.type === 'PLUS_CHECKOUT_FILL_BILLING_ADDRESS');
+  assert.equal(fillQueryMessage, undefined);
+  assert.equal(suggestionMessage, undefined);
+  assert.equal(ensureAddressMessage, undefined);
+  assert.equal(combinedFillMessage.frameId, 8);
+  assert.equal(combinedFillMessage.message.payload.addressSeed.skipAutocomplete, true);
+  assert.equal(combinedFillMessage.message.payload.addressSeed.source, 'meiguodizhi');
+  assert.equal(combinedFillMessage.message.payload.addressSeed.fallback.address1, 'Rosa-Luxemburg-Strasse 40');
+  assert.equal(combinedFillMessage.message.payload.addressSeed.fallback.city, 'Berlin');
+  assert.equal(combinedFillMessage.message.payload.addressSeed.fallback.postalCode, '69081');
+  assert.equal(fetchRequests.length, 1);
+  assert.equal(fetchRequests[0].url, 'https://www.meiguodizhi.com/api/v1/dz');
+  assert.deepEqual(JSON.parse(fetchRequests[0].init.body), {
+    city: 'Berlin',
+    path: '/de-address',
+    method: 'refresh',
+  });
+  assert.equal(events.completed[0].step, 'plus-checkout-billing');
+});
+
+test('Plus checkout billing uses the detected checkout country before choosing an address seed', async () => {
+  const requestedCountries = [];
+  const fetchRequests = [];
+  const { events, executor } = createExecutorHarness({
+    frames: [
+      { frameId: 0, url: 'https://chatgpt.com/checkout/openai_ie/cs_test' },
+      { frameId: 7, url: 'https://js.stripe.com/v3/elements-inner-payment.html' },
+      { frameId: 8, url: 'https://js.stripe.com/v3/elements-inner-address.html' },
+    ],
+    stateByFrame: {
+      0: { hasPayPal: false, paypalCandidates: [], hasSubscribeButton: true },
+      7: { hasPayPal: true, paypalCandidates: [{ tag: 'button', text: 'PayPal' }] },
+      8: {
+        hasPayPal: false,
+        paypalCandidates: [],
+        billingFieldsVisible: true,
+        countryText: 'Australia',
+      },
+    },
+    getAddressSeedForCountry: (countryValue) => {
+      requestedCountries.push(countryValue);
+      return /australia|au/i.test(String(countryValue || '')) ? createAuAddressSeed() : createAddressSeed();
+    },
+    fetchImpl: async (url, init) => {
+      fetchRequests.push({ url, init });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          status: 'ok',
+          address: {
+            Address: '98 Ocean Street',
+            City: 'Sydney South',
+            State: 'New South Wales',
+            Zip_Code: '2000',
+          },
+        }),
+      };
+    },
+  });
+
+  await executor.executePlusCheckoutBilling({ plusCheckoutCountry: 'DE' });
+
+  const combinedFillMessage = events.messages.find((entry) => entry.message.type === 'PLUS_CHECKOUT_FILL_BILLING_ADDRESS');
+  assert.equal(requestedCountries[0], 'AU');
+  assert.equal(combinedFillMessage.message.payload.addressSeed.countryCode, 'AU');
+  assert.equal(combinedFillMessage.message.payload.addressSeed.fallback.region, 'New South Wales');
+  assert.deepEqual(JSON.parse(fetchRequests[0].init.body), {
+    city: 'Sydney',
+    path: '/au-address',
+    method: 'refresh',
+  });
+});
+
+test('Plus checkout billing uses meiguodizhi country paths for localized countries without local seeds', async () => {
+  const fetchRequests = [];
+  const { events, executor } = createExecutorHarness({
+    frames: [
+      { frameId: 0, url: 'https://chatgpt.com/checkout/openai_ie/cs_test' },
+      { frameId: 7, url: 'https://js.stripe.com/v3/elements-inner-payment.html' },
+      { frameId: 8, url: 'https://js.stripe.com/v3/elements-inner-address.html' },
+    ],
+    stateByFrame: {
+      0: { hasPayPal: false, paypalCandidates: [], hasSubscribeButton: true },
+      7: { hasPayPal: true, paypalCandidates: [{ tag: 'button', text: 'PayPal' }] },
+      8: {
+        hasPayPal: false,
+        paypalCandidates: [],
+        billingFieldsVisible: true,
+        countryText: '日本',
+      },
+    },
+    fetchImpl: async (url, init) => {
+      fetchRequests.push({ url, init });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          status: 'ok',
+          address: {
+            Address: 'トウキョウト, ミナトク, シバダイモン, 10-4',
+            Trans_Address: '10-4, Shiba Daimon 2-chome, Minato-ku, Tokyo',
+            City: 'Tokyo',
+            State: 'Tokyo',
+            Zip_Code: '105-0012',
+          },
+        }),
+      };
+    },
+  });
+
+  await executor.executePlusCheckoutBilling({ plusCheckoutCountry: 'DE' });
+
+  const combinedFillMessage = events.messages.find((entry) => entry.message.type === 'PLUS_CHECKOUT_FILL_BILLING_ADDRESS');
+  assert.equal(combinedFillMessage.message.payload.addressSeed.countryCode, 'JP');
+  assert.equal(combinedFillMessage.message.payload.addressSeed.source, 'meiguodizhi');
+  assert.equal(combinedFillMessage.message.payload.addressSeed.fallback.address1, '10-4, Shiba Daimon 2-chome, Minato-ku, Tokyo');
+  assert.deepEqual(JSON.parse(fetchRequests[0].init.body), {
+    city: 'Tokyo',
+    path: '/jp-address',
+    method: 'refresh',
+  });
+});
+
+test('Plus checkout billing reports when the payment iframe exists but cannot receive the content script', async () => {
+  const { executor } = createExecutorHarness({
+    frames: [
+      { frameId: 0, url: 'https://chatgpt.com/checkout/openai_ie/cs_test' },
+      { frameId: 7, url: 'https://js.stripe.com/v3/elements-inner-payment.html' },
+    ],
+    stateByFrame: {
+      0: { hasPayPal: false, paypalCandidates: [], hasSubscribeButton: true },
+    },
+    readyByFrame: {
+      7: false,
+    },
+  });
+
+  await assert.rejects(
+    executor.executePlusCheckoutBilling({}),
+    /已定位到 PayPal 所在 iframe（frameId=7），但账单脚本无法注入该 iframe/
+  );
+});
+
+
+function createGpcPageHarness(states) {
+  const pageStates = Array.isArray(states) ? [...states] : [];
+  const clicks = [];
+  const modeClicks = [];
+  let cardModeReady = false;
+  return {
+    clicks,
+    modeClicks,
+    run(details) {
+      const source = String(details.func || '');
+      if (source.includes("findModeButton('卡密充值'")) {
+        if (!cardModeReady) {
+          modeClicks.push({ target: details.target?.tabId });
+          cardModeReady = true;
+          return [{
+            result: {
+              ok: true,
+              clicked: true,
+              isCardModeActive: false,
+              activeModeText: '卡密充值 使用付费卡密扣次充值',
+            },
+          }];
+        }
+        return [{
+          result: {
+            ok: true,
+            clicked: false,
+            isCardModeActive: true,
+            activeModeText: '卡密充值 使用付费卡密扣次充值',
+          },
+        }];
+      }
+      if (source.includes('button.click')) {
+        clicks.push({ target: details.target?.tabId });
+        return [{ result: { clicked: true, buttonText: '开始 Plus 充值' } }];
+      }
+      const state = pageStates.length > 1 ? pageStates.shift() : (pageStates[0] || {});
+      return [{
+        result: {
+          url: 'https://gpc.qlhazycoder.top/',
+          readyState: 'complete',
+          bodyText: state.bodyText || state.logText || '',
+          logText: state.logText || state.bodyText || '',
+          hasSubscriptionDone: Boolean(state.hasSubscriptionDone),
+          noTrial: Boolean(state.noTrial),
+          startButtonText: state.startButtonText || '开始 Plus 充值',
+          startButtonDisabled: Boolean(state.startButtonDisabled),
+          hasStartButton: true,
+          cardKeyValue: 'AAAA1111-BBBB2222-CCCC3333',
+          sessionLength: 256,
+          hasCardMode: state.hasCardMode !== false,
+          hasFreeMode: true,
+          isCardModeActive: state.isCardModeActive !== false,
+          activeModeText: state.isCardModeActive === false ? '免费充值' : '卡密充值 使用付费卡密扣次充值',
+        },
+      }];
+    },
+  };
+}
+
+function createGpcPageExecutorHarness(states, options = {}) {
+  const api = loadPlusCheckoutBillingModule();
+  const pageHarness = createGpcPageHarness(states);
+  const events = {
+    completed: [],
+    logs: [],
+    sleeps: [],
+    states: [],
+    updates: [],
+  };
+  const gpcTab = {
+    id: options.tabId || 77,
+    url: 'https://gpc.qlhazycoder.top/',
+    status: 'complete',
+  };
+  const executor = api.createPlusCheckoutBillingExecutor({
+    addLog: async (message, level = 'info') => events.logs.push({ message, level }),
+    chrome: {
+      tabs: {
+        get: async (tabId) => (tabId === gpcTab.id ? gpcTab : null),
+        query: async () => [gpcTab],
+        update: async (tabId, payload) => {
+          events.updates.push({ tabId, payload });
+          if (payload.url) gpcTab.url = payload.url;
+          return gpcTab;
+        },
+      },
+      scripting: {
+        executeScript: async (details) => pageHarness.run(details),
+      },
+      webNavigation: {
+        getAllFrames: async () => [],
+      },
+    },
+    completeNodeFromBackground: async (step, payload) => events.completed.push({ step, payload }),
+    ensureContentScriptReadyOnTabUntilStopped: async () => {},
+    fetch: async () => {
+      throw new Error('GPC page flow should not call task API');
+    },
+    generateRandomName: () => ({ firstName: 'Ada', lastName: 'Lovelace' }),
+    getAddressSeedForCountry: () => createAddressSeed(),
+    getState: async () => ({}),
+    getTabId: async () => gpcTab.id,
+    isTabAlive: async () => true,
+    markCurrentRegistrationAccountUsed: async () => {},
+    queryTabsInAutomationWindow: async () => [gpcTab],
+    setState: async (updates) => events.states.push(updates),
+    sleepWithStop: async (ms) => events.sleeps.push(ms),
+    waitForTabCompleteUntilStopped: async () => gpcTab,
+    throwIfStopped: () => {},
+  });
+  return { events, executor, gpcTab, pageHarness };
+}
+
+test('GPC billing clicks start and completes after page log shows subscription done', async () => {
+  const { events, executor, pageHarness } = createGpcPageExecutorHarness([
+    { startButtonText: '开始 Plus 充值', logText: 'SYSTEM 页面已就绪' },
+    { startButtonText: '任务进行中', logText: '开始处理任务' },
+    { startButtonText: '开始 Plus 充值', logText: '订阅完成', hasSubscriptionDone: true },
+  ]);
+
+  await executor.executePlusCheckoutBilling({
+    plusPaymentMethod: 'gpc-helper',
+    plusCheckoutSource: 'gpc-helper',
+    plusCheckoutTabId: 77,
+  });
+
+  assert.equal(pageHarness.clicks.length, 1);
+  assert.equal(events.completed.length, 1);
+  assert.equal(events.completed[0].step, 'plus-checkout-billing');
+  assert.equal(events.completed[0].payload.plusCheckoutSource, 'gpc-helper');
+  assert.equal(events.states.some((state) => state.gpcPageStatus === 'completed'), true);
+});
+
+test('GPC billing keeps prepared page, switches card mode, and clicks start instead of reloading home', async () => {
+  const { events, executor, pageHarness } = createGpcPageExecutorHarness([
+    { startButtonText: '停止当前任务', logText: '免费充值任务进行中', isCardModeActive: false },
+    { startButtonText: '开始 Plus 充值', logText: 'SYSTEM 页面已就绪', isCardModeActive: true },
+    { startButtonText: '任务进行中', logText: '开始处理任务', isCardModeActive: true },
+    { startButtonText: '开始 Plus 充值', logText: '订阅完成', hasSubscriptionDone: true, isCardModeActive: true },
+  ]);
+
+  await executor.executePlusCheckoutBilling({
+    plusPaymentMethod: 'gpc-helper',
+    plusCheckoutSource: 'gpc-helper',
+    plusCheckoutTabId: 77,
+  });
+
+  assert.equal(pageHarness.modeClicks.length, 1);
+  assert.equal(pageHarness.clicks.length, 1);
+  assert.equal(events.updates.some((event) => event.payload?.url === 'https://gpc.qlhazycoder.top/'), false);
+  assert.equal(events.completed.length, 1);
+});
+
+test('GPC billing restarts when start button returns without subscription done', async () => {
+  const { events, executor, pageHarness } = createGpcPageExecutorHarness([
+    { startButtonText: '开始 Plus 充值', logText: 'SYSTEM 页面已就绪' },
+    { startButtonText: '任务进行中', logText: '处理中' },
+    {
+      startButtonText: '开始 Plus 充值',
+      logText: '[02:17:28] ACTION 任务已提交 [02:17:28] SYSTEM 排队中，等待 worker 调度... [02:17:31] SUCCESS [02/09] 购买短信号码：+6283******846 [02:17:59] ERROR 卡密次数不足，任务已停止',
+    },
+    { startButtonText: '任务进行中', logText: '第二次处理中' },
+    { startButtonText: '开始 Plus 充值', logText: '订阅完成', hasSubscriptionDone: true },
+  ]);
+
+  await executor.executePlusCheckoutBilling({
+    plusPaymentMethod: 'gpc-helper',
+    plusCheckoutSource: 'gpc-helper',
+    plusCheckoutTabId: 77,
+  });
+
+  assert.equal(pageHarness.clicks.length, 2);
+  assert.equal(events.logs.some((entry) => /准备再次启动/.test(entry.message)), true);
+  assert.equal(events.logs.some((entry) => /准备再次启动.*最近日志：\[02:17:59\] ERROR 卡密次数不足，任务已停止/.test(entry.message)), true);
+  assert.equal(events.logs.some((entry) => /最近日志：\[02:17:28\] ACTION/.test(entry.message)), false);
+  assert.equal(events.completed.length, 1);
+});
+
+test('GPC billing collapses repeated running status logs with a multiplier', async () => {
+  const { events, executor, pageHarness } = createGpcPageExecutorHarness([
+    { startButtonText: '开始 Plus 充值', logText: 'SYSTEM 页面已就绪' },
+    { startButtonText: '任务进行中', logText: '处理中 1' },
+    { startButtonText: '任务进行中', logText: '处理中 2' },
+    { startButtonText: '任务进行中', logText: '处理中 3' },
+    { startButtonText: '开始 Plus 充值', logText: '订阅完成', hasSubscriptionDone: true },
+  ]);
+
+  await executor.executePlusCheckoutBilling({
+    plusPaymentMethod: 'gpc-helper',
+    plusCheckoutSource: 'gpc-helper',
+    plusCheckoutTabId: 77,
+  });
+
+  const runningStatusLogs = events.logs.filter((entry) => /GPC 页面状态：任务进行中/.test(entry.message));
+  assert.equal(pageHarness.clicks.length, 1);
+  assert.equal(runningStatusLogs.length, 1);
+  assert.match(runningStatusLogs[0].message, /任务进行中 ×3/);
+  assert.equal(events.completed.length, 1);
+});
+
+test('GPC billing collapses repeated start-ready status logs with a multiplier before terminal failure', async () => {
+  const { events, executor, pageHarness } = createGpcPageExecutorHarness([
+    {
+      startButtonText: '开始 Plus 充值',
+      logText: 'SYSTEM 页面已就绪',
+      isCardModeActive: false,
+    },
+    {
+      startButtonText: '开始 Plus 充值',
+      logText: 'SYSTEM 页面已就绪',
+      isCardModeActive: false,
+    },
+    {
+      startButtonText: '开始 Plus 充值',
+      logText: 'SYSTEM 页面已就绪',
+      isCardModeActive: false,
+    },
+    {
+      startButtonText: '开始 Plus 充值',
+      logText: '[02:20:09] ERROR 该账户没有试用资格',
+      noTrial: true,
+      isCardModeActive: false,
+    },
+  ]);
+
+  await assert.rejects(
+    () => executor.executePlusCheckoutBilling({
+      plusPaymentMethod: 'gpc-helper',
+      plusCheckoutSource: 'gpc-helper',
+      plusCheckoutTabId: 77,
+    }),
+    /PLUS_CHECKOUT_NON_FREE_TRIAL::/
+  );
+
+  const startReadyLogs = events.logs.filter((entry) => /GPC 页面状态：开始 Plus 充值/.test(entry.message));
+  const modeReadyLogs = events.logs.filter((entry) => /GPC 卡密充值模式已就绪，准备启动/.test(entry.message));
+  assert.equal(pageHarness.clicks.length, 0);
+  assert.equal(startReadyLogs.length, 1);
+  assert.equal(modeReadyLogs.length, 1);
+  assert.match(startReadyLogs[0].message, /开始 Plus 充值 ×4/);
+  assert.match(modeReadyLogs[0].message, /准备启动。 ×3/);
+  assert.equal(events.completed.length, 0);
+});
+
+test('GPC billing fails current round without restart when account has no trial eligibility', async () => {
+  const { events, executor, pageHarness } = createGpcPageExecutorHarness([
+    { startButtonText: '开始 Plus 充值', logText: '[02:20:00] ACTION 任务开始执行... [02:20:09] ERROR 该账户没有试用资格', noTrial: true },
+  ]);
+
+  await assert.rejects(
+    () => executor.executePlusCheckoutBilling({
+      plusPaymentMethod: 'gpc-helper',
+      plusCheckoutSource: 'gpc-helper',
+      plusCheckoutTabId: 77,
+    }),
+    /PLUS_CHECKOUT_NON_FREE_TRIAL::.*该账户没有试用资格.*最近日志：\[02:20:09\] ERROR 该账户没有试用资格/
+  );
+
+  assert.equal(pageHarness.clicks.length, 0);
+  assert.equal(events.completed.length, 0);
+});
+
+test('GPC billing treats no-trial log text as terminal even when page flag is missing', async () => {
+  const { events, executor, pageHarness } = createGpcPageExecutorHarness([
+    { startButtonText: '开始 Plus 充值', logText: 'SYSTEM 页面已就绪' },
+    { startButtonText: '任务进行中', logText: '处理中' },
+    {
+      startButtonText: '开始 Plus 充值',
+      logText: '[02:30:00] ACTION 任务开始执行... [02:30:18] ERROR 该账号没有试用资格',
+      noTrial: false,
+    },
+  ]);
+
+  await assert.rejects(
+    () => executor.executePlusCheckoutBilling({
+      plusPaymentMethod: 'gpc-helper',
+      plusCheckoutSource: 'gpc-helper',
+      plusCheckoutTabId: 77,
+    }),
+    /PLUS_CHECKOUT_NON_FREE_TRIAL::.*该账户没有试用资格.*最近日志：\[02:30:18\] ERROR 该账号没有试用资格/
+  );
+
+  assert.equal(pageHarness.clicks.length, 1);
+  assert.equal(events.logs.some((entry) => /准备再次启动/.test(entry.message)), false);
+  assert.equal(events.completed.length, 0);
+});
+
+test('GPC billing treats Plus trial-ineligible token guidance log as terminal even when page flag is missing', async () => {
+  const { events, executor, pageHarness } = createGpcPageExecutorHarness([
+    { startButtonText: '开始 Plus 充值', logText: 'SYSTEM 页面已就绪' },
+    { startButtonText: '任务进行中', logText: '处理中' },
+    {
+      startButtonText: '开始 Plus 充值',
+      logText: '[13:44:04] ERROR 任务失败：该账号不具备 Plus 试用资格，请更换有试用资格的账号 Token。。',
+      noTrial: false,
+    },
+  ]);
+
+  await assert.rejects(
+    () => executor.executePlusCheckoutBilling({
+      plusPaymentMethod: 'gpc-helper',
+      plusCheckoutSource: 'gpc-helper',
+      plusCheckoutTabId: 77,
+    }),
+    /PLUS_CHECKOUT_NON_FREE_TRIAL::.*最近日志：\[13:44:04\] ERROR 任务失败：该账号不具备 Plus 试用资格，请更换有试用资格的账号 Token。*/
+  );
+
+  assert.equal(pageHarness.clicks.length, 1);
+  assert.equal(events.logs.some((entry) => /准备再次启动/.test(entry.message)), false);
+  assert.equal(events.completed.length, 0);
+});
+
+test('GPC billing treats task execution error log as recoverable page-ended failure', async () => {
+  const { events, executor, pageHarness } = createGpcPageExecutorHarness([
+    { startButtonText: '开始 Plus 充值', logText: 'SYSTEM 页面已就绪' },
+    { startButtonText: '任务进行中', logText: '处理中' },
+    {
+      startButtonText: '开始 Plus 充值',
+      logText: '[03:25:39] SUCCESS [01/10] 检测运行环境 [03:25:49] SUCCESS [02/10] Checkout 订单创建成功 [03:25:54] SUCCESS [02/10] 解析 Midtrans Token [03:25:57] WARN [02/10] 执行错误 [03:25:57] ERROR 任务失败：执行错误',
+      noTrial: false,
+    },
+  ]);
+
+  await assert.rejects(
+    () => executor.executePlusCheckoutBilling({
+      plusPaymentMethod: 'gpc-helper',
+      plusCheckoutSource: 'gpc-helper',
+      plusCheckoutTabId: 77,
+    }),
+    /GPC_PAGE_FLOW_ENDED::步骤 7：GPC 页面任务执行错误，准备重新回到步骤 6 创建新 Checkout。.*最近日志：\[03:25:57\] ERROR 任务失败：执行错误/
+  );
+
+  assert.equal(pageHarness.clicks.length, 1);
+  assert.equal(events.logs.some((entry) => /准备再次启动/.test(entry.message)), false);
+  assert.equal(events.completed.length, 0);
+});
+
+test('GPC billing does not treat generic execution error log as recoverable Midtrans restart signal', async () => {
+  const { events, executor, pageHarness } = createGpcPageExecutorHarness([
+    { startButtonText: '开始 Plus 充值', logText: 'SYSTEM 页面已就绪' },
+    { startButtonText: '任务进行中', logText: '处理中' },
+    {
+      startButtonText: '开始 Plus 充值',
+      logText: '[03:25:57] WARN [02/10] 执行错误 [03:25:57] ERROR 任务失败：执行错误',
+      noTrial: false,
+    },
+    { startButtonText: '任务进行中', logText: '第二次处理中' },
+    { startButtonText: '开始 Plus 充值', logText: '订阅完成', hasSubscriptionDone: true },
+  ]);
+
+  await executor.executePlusCheckoutBilling({
+    plusPaymentMethod: 'gpc-helper',
+    plusCheckoutSource: 'gpc-helper',
+    plusCheckoutTabId: 77,
+  });
+
+  assert.equal(pageHarness.clicks.length, 2);
+  assert.equal(events.logs.some((entry) => /准备再次启动/.test(entry.message)), true);
+  assert.equal(events.completed.length, 1);
+});
+
+test('GPC billing times out when page never finishes', async () => {
+  const { executor, pageHarness } = createGpcPageExecutorHarness([
+    { startButtonText: '任务进行中', logText: '处理中' },
+  ]);
+
+  await assert.rejects(
+    () => executor.executePlusCheckoutBilling({
+      plusPaymentMethod: 'gpc-helper',
+      plusCheckoutSource: 'gpc-helper',
+      plusCheckoutTabId: 77,
+      gpcPageTimeoutSeconds: 0.01,
+    }),
+    /GPC 页面等待超时/
+  );
+
+  assert.equal(pageHarness.clicks.length, 0);
+});

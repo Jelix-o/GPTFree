@@ -1,0 +1,36 @@
+/docs/md
+
+/.github
+/_metadata/
+.vscode
+
+/data/account-run-history.txt
+/data/account-run-history.json
+.npm-test.log
+.omx/
+/node_modules
+/.runtime
+/docs/新步骤顺序
+__pycache__/
+*.pyc
+.worktrees/
+# Local exported runtime settings
+/config.json
+
+# Local credentials and runtime exports
+/.env
+/.env.*
+!/.env.example
+/config.local.json
+/settings.json
+/credentials.json
+/secrets.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.sqlite
+*.sqlite3
+*.db
+*.session
+*.token
